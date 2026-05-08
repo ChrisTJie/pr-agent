@@ -103,3 +103,44 @@ class TestGiteaProvider:
         args, kwargs = mock_api_client.call_api.call_args
         assert args[0] == '/repos/owner/repo/pulls/123/commits'
         assert kwargs.get('auth_settings') == ['AuthorizationHeaderToken']
+
+    @patch("pr_agent.git_providers.gitea_provider.should_skip_patch", return_value=True)
+    @patch("pr_agent.git_providers.gitea_provider.giteapy.ApiClient")
+    def test_get_file_content_skips_patch_extension(self, mock_api_client_cls, _mock_skip_patch):
+        from pr_agent.git_providers.gitea_provider import RepoApi
+
+        mock_api_client = mock_api_client_cls.return_value
+        repo_api = RepoApi(mock_api_client)
+
+        content = repo_api.get_file_content("owner", "repo", "sha1", "assets/image.webp")
+
+        assert content == ""
+        mock_api_client.call_api.assert_not_called()
+
+    @patch("pr_agent.git_providers.gitea_provider.should_skip_patch", return_value=False)
+    @patch("pr_agent.git_providers.gitea_provider.giteapy.ApiClient")
+    def test_get_file_content_returns_empty_on_404(self, mock_api_client_cls, _mock_skip_patch):
+        from pr_agent.git_providers.gitea_provider import ApiException, RepoApi
+
+        mock_api_client = mock_api_client_cls.return_value
+        mock_api_client.call_api.side_effect = ApiException(status=404, reason="Not Found")
+        repo_api = RepoApi(mock_api_client)
+
+        content = repo_api.get_file_content("owner", "repo", "sha1", "assets/missing.webp")
+
+        assert content == ""
+
+    @patch("pr_agent.git_providers.gitea_provider.giteapy.ApiClient")
+    def test_get_pull_request_diff_handles_non_utf8_bytes(self, mock_api_client_cls):
+        from pr_agent.git_providers.gitea_provider import RepoApi
+
+        mock_api_client = mock_api_client_cls.return_value
+        mock_response = MagicMock()
+        mock_response.data = BytesIO(b"diff --git a/a b/b\n+\x84\x86binary\n")
+        mock_api_client.call_api.return_value = mock_response
+        repo_api = RepoApi(mock_api_client)
+
+        diff = repo_api.get_pull_request_diff("owner", "repo", 123)
+
+        assert "diff --git" in diff
+        assert "binary" in diff

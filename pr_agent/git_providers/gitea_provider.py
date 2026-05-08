@@ -6,6 +6,7 @@ import giteapy
 from giteapy.rest import ApiException
 
 from pr_agent.algo.file_filter import filter_ignored
+from pr_agent.algo.git_patch_processing import should_skip_patch
 from pr_agent.algo.language_handler import is_valid_file
 from pr_agent.algo.types import EDIT_TYPE
 from pr_agent.algo.utils import (clip_tokens,
@@ -105,7 +106,7 @@ class GiteaProvider(GitProvider):
         for file in self.git_files:
             file_path = file.get("filename")
             # Ignore file from default settings
-            if not is_valid_file(file_path):
+            if not is_valid_file(file_path) or should_skip_patch(file_path):
                 continue
 
             if file_path and self.sha:
@@ -796,6 +797,25 @@ class RepoApi(giteapy.RepositoryApi):
             index=index
         )
 
+    def _extract_raw_data(self, response):
+        if hasattr(response, "data"):
+            return response.data.read()
+        if isinstance(response, tuple) and response and hasattr(response[0], "read"):
+            return response[0].read()
+
+        error_msg = f"Unexpected response format received from API: {type(response)}"
+        self.logger.error(error_msg)
+        raise RuntimeError(error_msg)
+
+    def _decode_raw_data(self, raw_data: bytes, context: str) -> str:
+        try:
+            return raw_data.decode("utf-8")
+        except UnicodeDecodeError as e:
+            self.logger.warning(
+                f"Decoding error in {context}. Falling back to replacement decode. Error: {e}"
+            )
+            return raw_data.decode("utf-8", errors="replace")
+
     def get_pull_request_diff(self, owner: str, repo: str, pr_number: int) -> str:
         """Get the diff content of a pull request using direct API call"""
         try:
@@ -811,16 +831,8 @@ class RepoApi(giteapy.RepositoryApi):
                 auth_settings=['AuthorizationHeaderToken']
             )
 
-            if hasattr(response, 'data'):
-                raw_data = response.data.read()
-                return raw_data.decode('utf-8')
-            elif isinstance(response, tuple):
-                raw_data = response[0].read()
-                return raw_data.decode('utf-8')
-            else:
-                error_msg = f"Unexpected response format received from API: {type(response)}"
-                self.logger.error(error_msg)
-                raise RuntimeError(error_msg)
+            raw_data = self._extract_raw_data(response)
+            return self._decode_raw_data(raw_data, f"pull request diff {owner}/{repo}#{pr_number}")
 
         except ApiException as e:
             self.logger.error(f"Error getting diff: {str(e)}")
@@ -916,6 +928,8 @@ class RepoApi(giteapy.RepositoryApi):
 
     def get_file_content(self, owner: str, repo: str, commit_sha: str, filepath: str) -> str:
         """Get raw file content from a specific commit"""
+        if should_skip_patch(filepath):
+            return ""
 
         try:
             url = f'/repos/{owner}/{repo}/raw/{filepath}'
@@ -934,17 +948,14 @@ class RepoApi(giteapy.RepositoryApi):
                 auth_settings=['AuthorizationHeaderToken']
             )
 
-            if hasattr(response, 'data'):
-                raw_data = response.data.read()
-                return raw_data.decode('utf-8')
-            elif isinstance(response, tuple):
-                raw_data = response[0].read()
-                return raw_data.decode('utf-8')
-
-            return ""
+            raw_data = self._extract_raw_data(response)
+            return self._decode_raw_data(raw_data, f"file content {filepath}")
 
         except ApiException as e:
-            self.logger.error(f"Error getting file: {filepath}, content: {e}")
+            if getattr(e, "status", None) == 404:
+                self.logger.info(f"File not found for ref in Gitea API: {filepath}")
+            else:
+                self.logger.error(f"Error getting file: {filepath}, content: {e}")
             return ""
         except Exception as e:
             self.logger.error(f"Unexpected error: {e}")
